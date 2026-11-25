@@ -1,0 +1,68 @@
+{
+  "manifest_version": 3,
+  "name": "Flowjet",
+  "version": "0.4.0",
+  "description": "轻量级纯浏览器视频多线程极速缓存与倍速播放扩展，支持滞回动态缓冲、长按倍速、页面净化与悬浮窗自动避让。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Flowjet",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://www.cycani.org/*",
+    "https://cycani.org/*",
+    "https://*.cycstream.com/*",
+    "https://libvio.host/*",
+    "https://*.libvio.host/*",
+    "https://*.libvio.tw/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.cycani.org/*",
+        "https://cycani.org/*",
+        "https://libvio.host/*",
+        "https://*.libvio.host/*"
+      ],
+      "js": [
+        "vendor/mp4box.all.min.js",
+        "engine.js",
+        "inject.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.cycani.org/*",
+        "https://cycani.org/*",
+        "https://libvio.host/*",
+        "https://*.libvio.host/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "ISOLATED"
+    }
+  ]
+}

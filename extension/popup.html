@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Flowjet</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fj-bg: #f6f6f8;
+        --fj-surface: #ffffff;
+        --fj-surface-2: #efeff2;
+        --fj-surface-hover: #e5e5ea;
+        --fj-border: rgba(0, 0, 0, 0.08);
+        --fj-border-strong: rgba(0, 0, 0, 0.14);
+        --fj-text: #141416;
+        --fj-text-muted: #63636b;
+        --fj-text-subtle: #8e8e98;
+        --fj-accent: #18181b;
+        --fj-accent-fg: #ffffff;
+        --fj-switch-off: #d4d4d8;
+        --fj-switch-knob: #ffffff;
+        --fj-switch-knob-on: #ffffff;
+        --fj-dot-active: #10b981;
+        --fj-dot-idle: #a1a1aa;
+        --fj-dot-paused: #d97706;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fj-bg: #111113;
+          --fj-surface: #1a1a1e;
+          --fj-surface-2: #25252b;
+          --fj-surface-hover: #303038;
+          --fj-border: rgba(255, 255, 255, 0.09);
+          --fj-border-strong: rgba(255, 255, 255, 0.16);
+          --fj-text: #f4f4f5;
+          --fj-text-muted: #a1a1aa;
+          --fj-text-subtle: #71717a;
+          --fj-accent: #f4f4f5;
+          --fj-accent-fg: #111113;
+          --fj-switch-off: #34343c;
+          --fj-switch-knob: #ffffff;
+          --fj-switch-knob-on: #141416;
+          --fj-dot-active: #34d399;
+          --fj-dot-idle: #71717a;
+          --fj-dot-paused: #f59e0b;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        width: 300px;
+        background: var(--fj-bg);
+        color: var(--fj-text);
+        border-radius: 14px;
+        overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 12px;
+        line-height: 1.35;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      body {
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 2px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+
+      .brand-mark {
+        width: 20px;
+        height: 20px;
+        border-radius: 6px;
+        background: #18181b;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+
+      .brand-name {
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        color: var(--fj-text);
+      }
+
+      .version-pill {
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--fj-text-subtle);
+        background: var(--fj-surface-2);
+        padding: 1px 6px;
+        border-radius: 999px;
+      }
+
+      .card {
+        background: var(--fj-surface);
+        border: 1px solid var(--fj-border);
+        border-radius: 12px;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .status-card {
+        gap: 6px;
+      }
+
+      .status-line {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .host-wrap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--fj-dot-idle);
+        flex-shrink: 0;
+      }
+
+      .status-dot.is-active {
+        background: var(--fj-dot-active);
+      }
+
+      .status-dot.is-paused {
+        background: var(--fj-dot-paused);
+      }
+
+      .host-text {
+        color: var(--fj-text);
+        font-weight: 600;
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .speed-text {
+        color: var(--fj-text);
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .status-bar {
+        height: 4px;
+        border-radius: 999px;
+        background: var(--fj-surface-2);
+        overflow: hidden;
+      }
+
+      .status-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: var(--fj-accent);
+        transition: width 0.25s ease;
+      }
+
+      .status-muted {
+        color: var(--fj-text-muted);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-height: 22px;
+      }
+
+      .sub-rows {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+        padding-top: 2px;
+      }
+
+      .sub-rows[hidden],
+      [hidden] {
+        display: none !important;
+      }
+
+      .label {
+        color: var(--fj-text);
+        font-weight: 500;
+        font-size: 12px;
+      }
+
+      .switch {
+        position: relative;
+        display: inline-block;
+        width: 34px;
+        height: 19px;
+        flex-shrink: 0;
+        cursor: pointer;
+      }
+
+      .switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+      }
+
+      .slider {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        background: var(--fj-switch-off);
+        transition: background 0.18s ease;
+      }
+
+      .slider::before {
+        content: "";
+        position: absolute;
+        left: 2px;
+        top: 2px;
+        width: 15px;
+        height: 15px;
+        border-radius: 50%;
+        background: var(--fj-switch-knob);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+        transition: transform 0.18s ease, background 0.18s ease;
+      }
+
+      .switch input:checked + .slider {
+        background: var(--fj-accent);
+      }
+
+      .switch input:checked + .slider::before {
+        transform: translateX(15px);
+        background: var(--fj-switch-knob-on);
+      }
+
+      .seg-group {
+        display: inline-flex;
+        border-radius: 9px;
+        background: var(--fj-surface-2);
+        padding: 2px;
+        gap: 2px;
+      }
+
+      .seg {
+        border: 0;
+        background: transparent;
+        color: var(--fj-text-muted);
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 8px;
+        border-radius: 7px;
+        cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
+      }
+
+      .seg:hover {
+        color: var(--fj-text);
+      }
+
+      .seg.is-active {
+        background: var(--fj-accent);
+        color: var(--fj-accent-fg);
+      }
+
+      .key-box {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .keycap-btn {
+        border: 1px solid var(--fj-border-strong);
+        background: var(--fj-surface-2);
+        color: var(--fj-text);
+        border-radius: 8px;
+        padding: 3px 10px;
+        min-width: 60px;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 0.15s ease, border-color 0.15s ease;
+      }
+
+      .keycap-btn:hover {
+        background: var(--fj-surface-hover);
+      }
+
+      .keycap-btn.is-recording {
+        background: var(--fj-accent);
+        color: var(--fj-accent-fg);
+        border-color: var(--fj-accent);
+      }
+
+      .reset-btn {
+        border: 1px solid var(--fj-border);
+        background: var(--fj-surface-2);
+        color: var(--fj-text-muted);
+        border-radius: 8px;
+        width: 24px;
+        height: 23px;
+        padding: 0;
+        font-size: 12px;
+        line-height: 1;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .reset-btn:hover {
+        background: var(--fj-surface-hover);
+        color: var(--fj-text);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+            <path d="M3.2 4.2L7 8L3.2 11.8" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M8.5 3.6L12.8 8L8.5 12.4" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </span>
+        <span class="brand-name">Flowjet</span>
+        <span class="version-pill">0.4</span>
+      </div>
+      <label class="switch" title="启用/暂停视频加速">
+        <input type="checkbox" id="opt-enabled" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="card status-card" id="status-card">
+      <div class="status-line">
+        <div class="host-wrap">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-host" class="host-text">检测中...</span>
+        </div>
+        <span id="status-speed" class="speed-text">--</span>
+      </div>
+      <div class="status-bar" id="status-bar-wrap" hidden>
+        <div class="status-bar-fill" id="status-bar-fill" style="width: 0%"></div>
+      </div>
+      <div class="status-line">
+        <span id="status-cache" class="status-muted">打开支持站点播放页生效</span>
+        <span id="status-window" class="status-muted"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="label">页面悬浮窗</span>
+        <label class="switch">
+          <input type="checkbox" id="opt-show-hud" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row" title="关闭后仅缓冲前方窗口，切集或离页后自动清理">
+        <span class="label">整集预缓存</span>
+        <label class="switch">
+          <input type="checkbox" id="opt-full-prefetch" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row">
+        <span class="label">去广告</span>
+        <label class="switch">
+          <input type="checkbox" id="opt-adblock" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row">
+        <span class="label">并发数</span>
+        <div class="seg-group">
+          <button type="button" class="seg" data-conc="16">16</button>
+          <button type="button" class="seg" data-conc="24">24</button>
+          <button type="button" class="seg" data-conc="32">32</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="label">默认倍速</span>
+        <div class="seg-group">
+          <button type="button" class="seg" data-def-rate="1">1x</button>
+          <button type="button" class="seg" data-def-rate="1.25">1.25x</button>
+          <button type="button" class="seg" data-def-rate="1.5">1.5x</button>
+          <button type="button" class="seg" data-def-rate="2">2x</button>
+        </div>
+      </div>
+
+      <div class="row" title="倍速时自动扩大缓冲窗口防止卡顿">
+        <span class="label">长按倍速</span>
+        <label class="switch">
+          <input type="checkbox" id="opt-hold-enabled" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="sub-rows" id="hold-sub-rows">
+        <div class="row">
+          <span class="label">长按倍速值</span>
+          <div class="seg-group">
+            <button type="button" class="seg" data-hold-rate="2">2x</button>
+            <button type="button" class="seg" data-hold-rate="2.5">2.5x</button>
+            <button type="button" class="seg" data-hold-rate="3">3x</button>
+            <button type="button" class="seg" data-hold-rate="4">4x</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <span class="label">快捷键</span>
+          <div class="key-box">
+            <button type="button" class="keycap-btn" id="btn-record-key" title="点击修改长按快捷键">Space</button>
+            <button type="button" class="reset-btn" id="btn-reset-key" title="恢复为空格 (Space)" hidden>↺</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
