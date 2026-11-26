@@ -3,13 +3,22 @@
 
   const MP4Box = window.MP4Box;
   const BLOCK_SIZE = 256 * 1024; // 256 KB
-  const CACHE_NAME = "cycity-boost-v1";
+  const LEGACY_CACHE_NAME = "cycity-boost-v1";
+  const EP_CACHE_PREFIX = "flowjet-ep-";
   const CACHE_ORIGIN = "https://cycity-cache.local";
   const CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours automatic expiry
+  const LEASE_STORAGE_KEY = "flowjet_active_leases_v1";
+  const LEASE_TTL_MS = 90 * 1000; // Safe across Chrome's 60s background timer throttling
+  const LEASE_HEARTBEAT_MS = 15 * 1000;
+  const MAX_INACTIVE_EPISODES = 2;
+  const DISK_WRITE_CONCURRENCY = 6;
+  const FETCH_STALL_TIMEOUT_MS = 12000;
   const HOT_RAM_MAX_BLOCKS = 512; // 128 MB per session
   const URGENT_WINDOW_BLOCKS = 12; // 3 MB ahead of playhead
   const BASE_PREFETCH_MB = 36; // Default ~36 MB lookahead at 1.0x when fullPrefetch is OFF
-  const BASE_MSE_AHEAD_SEC = 75; // Scales up dynamically at higher playbackRate
+  const BASE_MSE_AHEAD_SEC = 45; // Scales up to 75s at higher playbackRate
+  const MSE_BEHIND_EVICT_TRIGGER_SEC = 35;
+  const MSE_BEHIND_KEEP_SEC = 20;
   const HEDGE_THRESHOLD_MS = 1200;
   const SPEED_WINDOW_MS = 3000;
   const MAX_PENDING_SEGS_PER_TRACK = 12;
@@ -53,12 +62,12 @@
     return `${type}/mp4; codecs="${c}"`;
   }
 
-  function isBufferedAt(buffered, timeSec, tolerance = 0.4) {
+  function isBufferedAt(buffered, timeSec, startTolerance = 0, endMargin = 0.15) {
     if (!buffered || buffered.length === 0) return false;
     for (let i = 0; i < buffered.length; i++) {
       const s = buffered.start(i);
       const e = buffered.end(i);
-      if (timeSec >= s - tolerance && timeSec <= e - 0.1) {
+      if (timeSec >= s - startTolerance && timeSec <= e - endMargin) {
         return true;
       }
     }
@@ -118,10 +127,123 @@
     }
   }
 
+  function readActiveLeases() {
+    const now = Date.now();
+    const valid = {};
+    try {
+      const raw = window.localStorage.getItem(LEASE_STORAGE_KEY);
+      if (!raw) return valid;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return valid;
+      for (const [id, entry] of Object.entries(parsed)) {
+        if (
+          entry &&
+          typeof entry.videoKey === "string" &&
+          Number.isFinite(entry.updatedAt) &&
+          now - entry.updatedAt <= LEASE_TTL_MS
+        ) {
+          valid[id] = entry;
+        }
+      }
+    } catch {}
+    return valid;
+  }
+
+  function touchLease(leaseId, videoKey) {
+    if (!leaseId || !videoKey) return;
+    try {
+      const leases = readActiveLeases();
+      leases[leaseId] = { videoKey, updatedAt: Date.now() };
+      window.localStorage.setItem(LEASE_STORAGE_KEY, JSON.stringify(leases));
+    } catch {}
+  }
+
+  function releaseLease(leaseId) {
+    if (!leaseId) return;
+    try {
+      const leases = readActiveLeases();
+      if (leaseId in leases) {
+        delete leases[leaseId];
+        if (Object.keys(leases).length === 0) {
+          window.localStorage.removeItem(LEASE_STORAGE_KEY);
+        } else {
+          window.localStorage.setItem(LEASE_STORAGE_KEY, JSON.stringify(leases));
+        }
+      }
+    } catch {}
+  }
+
+  function getActiveLeaseVideoKeys() {
+    const keys = new Set();
+    const leases = readActiveLeases();
+    for (const entry of Object.values(leases)) {
+      if (entry && entry.videoKey) keys.add(entry.videoKey);
+    }
+    if (activeSession && !activeSession.destroyed && activeSession.downloader?.videoKey) {
+      keys.add(activeSession.downloader.videoKey);
+    }
+    return keys;
+  }
+
+  function hasAnyActiveLease() {
+    return getActiveLeaseVideoKeys().size > 0;
+  }
+
+  async function purgeInactiveEpisodes(keepVideoKey = null, maxKeepInactive = MAX_INACTIVE_EPISODES) {
+    if (typeof window.caches === "undefined") return 0;
+    let removed = 0;
+    try {
+      const allNames = await window.caches.keys();
+      const activeKeys = getActiveLeaseVideoKeys();
+
+      if (allNames.includes(LEGACY_CACHE_NAME) && activeKeys.size === 0) {
+        await window.caches.delete(LEGACY_CACHE_NAME);
+        removed++;
+      }
+
+      const candidates = [];
+      for (let i = 0; i < allNames.length; i++) {
+        const name = allNames[i];
+        if (!name.startsWith(EP_CACHE_PREFIX)) continue;
+        const videoKey = name.slice(EP_CACHE_PREFIX.length);
+        if (keepVideoKey && videoKey === keepVideoKey) continue;
+        if (activeKeys.has(videoKey)) continue;
+
+        let updatedAt = 0;
+        try {
+          const cache = await window.caches.open(name);
+          const metaResp = await cache.match(`${CACHE_ORIGIN}/${videoKey}/meta`);
+          if (metaResp) {
+            const meta = await metaResp.json();
+            if (meta && Number.isFinite(meta.updatedAt)) {
+              updatedAt = meta.updatedAt;
+            }
+          }
+        } catch {}
+        candidates.push({ name, updatedAt });
+      }
+
+      if (candidates.length <= maxKeepInactive) return removed;
+      candidates.sort((a, b) => b.updatedAt - a.updatedAt);
+      for (let i = maxKeepInactive; i < candidates.length; i++) {
+        if (await window.caches.delete(candidates[i].name)) {
+          removed++;
+        }
+      }
+    } catch {}
+    return removed;
+  }
+
   class BlockStore {
-    constructor(videoKey) {
+    constructor(videoKey, onRamEvict = null) {
       this.videoKey = videoKey;
+      this.cacheName = `${EP_CACHE_PREFIX}${videoKey}`;
+      this.onRamEvict = onRamEvict;
       this.ram = new Map();
+      this.flushing = new Map(); // idx -> Uint8Array while disk write is queued or in-flight
+      this.diskWriteQueue = [];
+      this.activeDiskWrites = 0;
+      this.closed = false;
       this.cache = null;
       this.diskSupported = typeof window.caches !== "undefined";
     }
@@ -129,7 +251,7 @@
     async open() {
       if (!this.diskSupported) return null;
       try {
-        this.cache = await window.caches.open(CACHE_NAME);
+        this.cache = await window.caches.open(this.cacheName);
       } catch {
         this.cache = null;
         this.diskSupported = false;
@@ -183,7 +305,12 @@
       if (!this.cache) return;
       try {
         const resp = new Response(
-          JSON.stringify({ totalSize, blockSize: BLOCK_SIZE, updatedAt: Date.now() }),
+          JSON.stringify({
+            videoKey: this.videoKey,
+            totalSize,
+            blockSize: BLOCK_SIZE,
+            updatedAt: Date.now()
+          }),
           { headers: { "Content-Type": "application/json" } }
         );
         await this.cache.put(this.metaUrl(), resp);
@@ -192,84 +319,152 @@
 
     getRam(idx) {
       const val = this.ram.get(idx);
-      if (!val) return null;
-      this.ram.delete(idx);
-      this.ram.set(idx, val);
-      return val;
+      if (val) {
+        this.ram.delete(idx);
+        this.ram.set(idx, val);
+        return val;
+      }
+      return this.flushing.get(idx) || null;
     }
 
-    putRam(idx, uint8) {
+    isFlushing(idx) {
+      return this.flushing.has(idx);
+    }
+
+    pickRamVictim(cursorBlock) {
+      const hotStart = Math.max(0, cursorBlock - 16);
+      const hotEnd = cursorBlock + 32;
+      let fallbackFar = null;
+      let fallbackFarDist = -1;
+      let oldest = null;
+
+      for (const k of this.ram.keys()) {
+        if (oldest === null) oldest = k;
+        if (k < hotStart) {
+          return k;
+        }
+        if (k < cursorBlock || k > hotEnd) {
+          const dist = Math.abs(k - (cursorBlock + 16));
+          if (dist > fallbackFarDist) {
+            fallbackFarDist = dist;
+            fallbackFar = k;
+          }
+        }
+      }
+      return fallbackFar !== null ? fallbackFar : oldest;
+    }
+
+    putRam(idx, uint8, cursorBlock = 0) {
       if (this.ram.has(idx)) {
         this.ram.delete(idx);
       } else if (this.ram.size >= HOT_RAM_MAX_BLOCKS) {
-        const oldest = this.ram.keys().next().value;
-        if (oldest !== undefined) this.ram.delete(oldest);
+        const victim = this.pickRamVictim(cursorBlock);
+        if (victim !== null && victim !== undefined) {
+          this.ram.delete(victim);
+          if (this.onRamEvict) {
+            this.onRamEvict(victim);
+          }
+        }
       }
       this.ram.set(idx, uint8);
     }
 
-    async getDisk(idx) {
+    async getDisk(idx, cursorBlock = 0) {
+      const flushingHit = this.flushing.get(idx);
+      if (flushingHit) {
+        this.putRam(idx, flushingHit, cursorBlock);
+        return flushingHit;
+      }
+      if (!this.diskSupported) return null;
+      if (!this.cache) await this.open();
       if (!this.cache) return null;
-      try {
-        const resp = await this.cache.match(this.blockUrl(idx));
-        if (!resp) return null;
-        const ab = await resp.arrayBuffer();
-        const u8 = new Uint8Array(ab);
-        this.putRam(idx, u8);
-        return u8;
-      } catch {
-        return null;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const resp = await this.cache.match(this.blockUrl(idx));
+          if (!resp) return null;
+          const ab = await resp.arrayBuffer();
+          const u8 = new Uint8Array(ab);
+          this.putRam(idx, u8, cursorBlock);
+          return u8;
+        } catch {
+          if (attempt === 0) {
+            await this.open();
+            if (!this.cache) return null;
+          }
+        }
+      }
+      return null;
+    }
+
+    putDisk(idx, uint8, onDone = null) {
+      if (!this.diskSupported || this.closed) {
+        if (onDone) onDone(idx, false);
+        return;
+      }
+      this.flushing.set(idx, uint8);
+      this.diskWriteQueue.push({ idx, uint8, onDone });
+      this.drainDiskQueue();
+    }
+
+    drainDiskQueue() {
+      while (this.activeDiskWrites < DISK_WRITE_CONCURRENCY && this.diskWriteQueue.length > 0) {
+        const task = this.diskWriteQueue.shift();
+        this.activeDiskWrites++;
+        this.writeSingleDiskTask(task).finally(() => {
+          this.activeDiskWrites--;
+          if (!this.closed && this.diskWriteQueue.length > 0) {
+            this.drainDiskQueue();
+          }
+        });
       }
     }
 
-    putDisk(idx, uint8) {
-      if (!this.cache) return;
-      // Fire-and-forget async Cache API write; clone bytes so RAM buffer stays isolated
+    async writeSingleDiskTask({ idx, uint8, onDone }) {
+      let ok = false;
       try {
-        const resp = new Response(uint8, {
-          headers: { "Content-Type": "application/octet-stream" }
-        });
-        this.cache.put(this.blockUrl(idx), resp).catch(() => {});
+        if (!this.closed && this.diskSupported) {
+          if (!this.cache) await this.open();
+          if (this.cache) {
+            const url = this.blockUrl(idx);
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                const resp = new Response(uint8.slice(), {
+                  headers: { "Content-Type": "application/octet-stream" }
+                });
+                await this.cache.put(url, resp);
+                ok = true;
+                break;
+              } catch {
+                if (attempt === 0) {
+                  await purgeInactiveEpisodes(this.videoKey, 0);
+                  await this.open();
+                }
+              }
+            }
+          }
+        }
       } catch {}
+
+      if (this.flushing.get(idx) === uint8) {
+        this.flushing.delete(idx);
+      }
+      if (onDone) {
+        try {
+          onDone(idx, ok);
+        } catch {}
+      }
     }
 
     clearRam() {
+      this.closed = true;
       this.ram.clear();
+      this.diskWriteQueue.length = 0;
+      this.flushing.clear();
     }
 
     async purgeOtherEpisodes(keepVideoKey) {
-      if (!this.cache) await this.open();
-      if (!this.cache) return 0;
-      let removed = 0;
-      try {
-        const keepPrefix = `${CACHE_ORIGIN}/${keepVideoKey}/`;
-        const reqs = await this.cache.keys();
-        const toDelete = [];
-        let hasKeepKeys = false;
-        for (let i = 0; i < reqs.length; i++) {
-          if (reqs[i].url.startsWith(keepPrefix)) {
-            hasKeepKeys = true;
-          } else {
-            toDelete.push(reqs[i]);
-          }
-        }
-        if (toDelete.length === 0) return 0;
-
-        if (!hasKeepKeys) {
-          // Fast path when switching to a new episode: drop entire old cache store in one call
-          await window.caches.delete(CACHE_NAME);
-          this.cache = await window.caches.open(CACHE_NAME);
-          return toDelete.length;
-        }
-
-        // Otherwise delete stale entries in small batches so CacheStorage stays responsive
-        for (let i = 0; i < toDelete.length; i += 16) {
-          const batch = toDelete.slice(i, i + 16);
-          await Promise.all(batch.map((req) => this.cache.delete(req).catch(() => {})));
-          removed += batch.length;
-        }
-      } catch {}
-      return removed;
+      return purgeInactiveEpisodes(keepVideoKey, MAX_INACTIVE_EPISODES);
     }
   }
 
@@ -286,7 +481,7 @@
       this.parsedUrl.hash = "";
       this.cleanUrl = this.parsedUrl.toString();
       this.videoKey = videoKey;
-      this.store = new BlockStore(videoKey);
+      this.store = new BlockStore(videoKey, (evictedIdx) => this.handleRamEvict(evictedIdx));
       this.concurrency = Math.min(32, Math.max(4, Number(config.concurrency) || 24));
       this.basePrefetchMb = Math.max(16, Number(config.prefetchMb) || BASE_PREFETCH_MB);
       this.fullPrefetch = Boolean(config.fullPrefetch);
@@ -298,7 +493,8 @@
       this.totalSize = 0;
       this.totalBlocks = 0;
       this.states = new Uint8Array(0);
-      this.inFlightMap = new Map(); // blockIdx -> { startedAt, hedged, waiters: [], ac: AbortController }
+      this.diskSaved = new Uint8Array(0);
+      this.inFlightMap = new Map(); // blockIdx -> { startedAt, hedged, waiters: [], attempts: Set, maxFilled: 0 }
       this.cursorBlock = 0;
       this.activeWorkers = 0;
       this.cachedCount = 0;
@@ -310,6 +506,33 @@
       this.wakeResolvers = [];
       this.workersStarted = false;
       this.refillActive = true;
+      this.rateLimitUntil = 0;
+    }
+
+    handleRamEvict(idx) {
+      if (this.destroyed || idx < 0 || idx >= this.totalBlocks) return;
+      if (this.states[idx] === STATE_RAM) {
+        if (this.diskSaved[idx] === 1 || this.store.isFlushing(idx)) {
+          this.states[idx] = STATE_DISK;
+        } else {
+          this.states[idx] = STATE_MISSING;
+          this.cachedCount = Math.max(0, this.cachedCount - 1);
+        }
+      }
+    }
+
+    handleDiskWriteDone(idx, ok) {
+      if (this.destroyed || idx < 0 || idx >= this.totalBlocks) return;
+      if (ok) {
+        this.diskSaved[idx] = 1;
+        return;
+      }
+      if (this.states[idx] === STATE_DISK) {
+        this.states[idx] = STATE_MISSING;
+        this.cachedCount = Math.max(0, this.cachedCount - 1);
+        this.syncRefillState();
+        this.wakeAll();
+      }
     }
 
     contiguousCachedAhead() {
@@ -429,11 +652,13 @@
       this.totalSize = totalSize;
       this.totalBlocks = Math.max(1, Math.ceil(totalSize / BLOCK_SIZE));
       this.states = new Uint8Array(this.totalBlocks);
+      this.diskSaved = new Uint8Array(this.totalBlocks);
 
       for (let i = 0; i < diskBlocks.length; i++) {
         const idx = diskBlocks[i];
         if (idx >= 0 && idx < this.totalBlocks && this.states[idx] === STATE_MISSING) {
           this.states[idx] = STATE_DISK;
+          this.diskSaved[idx] = 1;
           this.cachedCount++;
         }
       }
@@ -485,28 +710,57 @@
           if (this.states[idx] === STATE_INFLIGHT) {
             this.states[idx] = STATE_MISSING;
           }
-          for (let i = 0; i < entry.waiters.length; i++) {
-            entry.waiters[i](null);
+          for (const ac of entry.attempts) {
+            try {
+              ac.abort();
+            } catch {}
           }
-          try {
-            entry.ac.abort();
-          } catch {}
+          entry.attempts.clear();
         }
       }
       this.syncRefillState();
       return aborted;
     }
 
-    setCursorByte(byteOffset) {
+    abortStalePrefetchOnSeek(newCursor) {
+      if (this.totalBlocks === 0) return 0;
+      let aborted = 0;
+      const urgentKeepEnd = newCursor + 32;
+      for (const [idx, entry] of Array.from(this.inFlightMap.entries())) {
+        if (entry.waiters.length > 0) continue;
+        const isCritical = idx <= 3 || idx === this.totalBlocks - 1;
+        if (isCritical) continue;
+        if (idx >= newCursor && idx < urgentKeepEnd) continue;
+        if (entry.maxFilled >= this.blockLen(idx) * 0.5) continue;
+
+        aborted++;
+        this.inFlightMap.delete(idx);
+        if (this.states[idx] === STATE_INFLIGHT) {
+          this.states[idx] = STATE_MISSING;
+        }
+        for (const ac of entry.attempts) {
+          try {
+            ac.abort();
+          } catch {}
+        }
+        entry.attempts.clear();
+      }
+      return aborted;
+    }
+
+    setCursorByte(byteOffset, isSeek = false) {
       const prev = this.cursorBlock;
       const idx = Math.min(
         this.totalBlocks - 1,
         Math.max(0, Math.floor(byteOffset / BLOCK_SIZE))
       );
-      if (idx !== prev) {
+      if (isSeek && Math.abs(idx - prev) > 8) {
+        this.abortStalePrefetchOnSeek(idx);
+      }
+      if (idx !== prev || isSeek) {
         this.cursorBlock = idx;
         this.syncRefillState();
-        if (this.refillActive || idx < prev || Math.abs(idx - prev) > 4) {
+        if (isSeek || this.refillActive || idx < prev || Math.abs(idx - prev) > 4) {
           this.wakeAll();
         }
       }
@@ -584,6 +838,11 @@
           await this.waitWake(1000);
           continue;
         }
+        const now = performance.now();
+        if (this.rateLimitUntil > now) {
+          await sleep(Math.min(1500, this.rateLimitUntil - now));
+          continue;
+        }
         const idx = this.pickNextBlock();
         if (idx === null) {
           await this.waitWake(400);
@@ -612,7 +871,8 @@
           startedAt: performance.now(),
           hedged: false,
           waiters: [],
-          ac: new AbortController()
+          attempts: new Set(),
+          maxFilled: 0
         };
         this.inFlightMap.set(idx, entry);
       }
@@ -623,6 +883,12 @@
       const entry = this.inFlightMap.get(idx);
       if (!entry || (expectedEntry && entry !== expectedEntry)) return;
       this.inFlightMap.delete(idx);
+      for (const ac of entry.attempts) {
+        try {
+          ac.abort();
+        } catch {}
+      }
+      entry.attempts.clear();
       for (let i = 0; i < entry.waiters.length; i++) {
         entry.waiters[i](u8OrNull);
       }
@@ -638,24 +904,44 @@
       const end = start + len - 1;
       const url = this.shardUrl(workerIdx);
       const refPolicy = this.supportsWildcard ? "no-referrer" : "strict-origin-when-cross-origin";
+      const attemptAc = new AbortController();
+      entry.attempts.add(attemptAc);
+
+      let stallTimer = null;
+      const resetStallTimer = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          try {
+            attemptAc.abort();
+          } catch {}
+        }, FETCH_STALL_TIMEOUT_MS);
+      };
 
       try {
+        resetStallTimer();
         const resp = await fetch(url, {
           headers: { Range: `bytes=${start}-${end}` },
           mode: "cors",
           credentials: "omit",
           referrerPolicy: refPolicy,
-          signal: entry.ac.signal
+          signal: attemptAc.signal
         });
 
         const validStatus =
           resp.status === 206 || (resp.status === 200 && start === 0 && len === this.totalSize);
         if (!validStatus) {
+          if (resp.status === 429 || resp.status === 503) {
+            this.rateLimitUntil = Math.max(this.rateLimitUntil, performance.now() + 1500);
+          }
           if ((resp.status === 403 || resp.status === 404) && !this.wildcardDisabled && this.supportsWildcard) {
             this.wildcardDisabled = true;
           }
           try { await resp.body?.cancel(); } catch {}
-          this.failInFlight(idx, entry);
+          attemptAc._fjRemoved = true;
+          entry.attempts.delete(attemptAc);
+          if (entry.attempts.size === 0) {
+            this.failInFlight(idx, entry);
+          }
           return false;
         }
 
@@ -663,17 +949,23 @@
         let filled = 0;
         const reader = resp.body.getReader();
         while (true) {
+          resetStallTimer();
           const { done, value } = await reader.read();
           if (done) break;
-          if (this.destroyed || entry.ac.signal.aborted) {
+          if (this.destroyed || attemptAc.signal.aborted || this.inFlightMap.get(idx) !== entry) {
             try { await reader.cancel(); } catch {}
-            this.failInFlight(idx, entry);
+            attemptAc._fjRemoved = true;
+            entry.attempts.delete(attemptAc);
+            if (entry.attempts.size === 0) {
+              this.failInFlight(idx, entry);
+            }
             return false;
           }
           const copyLen = Math.min(value.byteLength, len - filled);
           if (copyLen > 0) {
             buf.set(value.subarray(0, copyLen), filled);
             filled += copyLen;
+            if (filled > entry.maxFilled) entry.maxFilled = filled;
             this.speedMeter.record(copyLen);
           }
           if (filled >= len) {
@@ -682,25 +974,48 @@
           }
         }
 
-        if (filled !== len || entry.ac.signal.aborted || this.inFlightMap.get(idx) !== entry) {
-          this.failInFlight(idx, entry);
+        if (filled !== len || attemptAc.signal.aborted || this.inFlightMap.get(idx) !== entry) {
+          attemptAc._fjRemoved = true;
+          entry.attempts.delete(attemptAc);
+          if (entry.attempts.size === 0) {
+            this.failInFlight(idx, entry);
+          }
           return false;
         }
 
+        attemptAc._fjRemoved = true;
+        entry.attempts.delete(attemptAc);
+
         if (this.states[idx] !== STATE_RAM) {
-          this.store.putRam(idx, buf);
-          this.store.putDisk(idx, buf);
+          const inHotWindow =
+            !this.store.diskSupported ||
+            entry.waiters.length > 0 ||
+            (idx >= this.cursorBlock - 16 && idx <= this.cursorBlock + 256);
+
           if (this.states[idx] === STATE_MISSING || this.states[idx] === STATE_INFLIGHT) {
             this.cachedCount++;
           }
-          this.states[idx] = STATE_RAM;
+          if (inHotWindow) {
+            this.store.putRam(idx, buf, this.cursorBlock);
+            this.states[idx] = STATE_RAM;
+          } else {
+            this.states[idx] = STATE_DISK;
+          }
+          this.store.putDisk(idx, buf, (bIdx, ok) => this.handleDiskWriteDone(bIdx, ok));
           this.syncRefillState();
         }
         this.resolveInFlight(idx, buf, entry);
         return true;
       } catch {
-        this.failInFlight(idx, entry);
+        if (!attemptAc._fjRemoved) {
+          entry.attempts.delete(attemptAc);
+        }
+        if (entry.attempts.size === 0) {
+          this.failInFlight(idx, entry);
+        }
         return false;
+      } finally {
+        if (stallTimer) clearTimeout(stallTimer);
       }
     }
 
@@ -717,10 +1032,17 @@
     }
 
     async readBlock(idx) {
-      const deadline = performance.now() + 35000;
+      let foregroundWaitMs = 0;
+      let lastCheck = performance.now();
       let waitedForNet = false;
 
       while (!this.destroyed) {
+        const now = performance.now();
+        if (typeof document === "undefined" || !document.hidden) {
+          foregroundWaitMs += Math.min(1000, Math.max(0, now - lastCheck));
+        }
+        lastCheck = now;
+
         const ramHit = this.store.getRam(idx);
         if (ramHit) {
           if (!waitedForNet) {
@@ -731,17 +1053,22 @@
         }
 
         const st = this.states[idx];
-        if (st === STATE_DISK) {
-          const diskData = await this.store.getDisk(idx);
+        if (st === STATE_DISK || st === STATE_RAM) {
+          const diskData = await this.store.getDisk(idx, this.cursorBlock);
           if (diskData) {
             this.states[idx] = STATE_RAM;
+            this.diskSaved[idx] = 1;
             if (!waitedForNet) {
               this.cacheHits++;
               this.cacheHitBytes += diskData.byteLength;
             }
             return diskData;
           }
-          this.states[idx] = STATE_MISSING;
+          this.diskSaved[idx] = 0;
+          if (this.states[idx] === STATE_DISK || this.states[idx] === STATE_RAM) {
+            this.states[idx] = STATE_MISSING;
+            this.cachedCount = Math.max(0, this.cachedCount - 1);
+          }
         }
 
         waitedForNet = true;
@@ -785,7 +1112,7 @@
           await sleep(100);
         }
 
-        if (performance.now() > deadline) {
+        if (foregroundWaitMs > 45000) {
           throw new Error(`timeout waiting for block ${idx}`);
         }
       }
@@ -839,9 +1166,6 @@
         this.abortController.abort();
       } catch {}
       for (const [idx, entry] of Array.from(this.inFlightMap.entries())) {
-        try {
-          entry.ac.abort();
-        } catch {}
         this.resolveInFlight(idx, null, entry);
       }
       this.wakeAll();
@@ -869,20 +1193,46 @@
       this.seekEpoch = 0;
       this.pendingSeekTime = null;
       this.seekDebounceTimer = null;
+      this.seekWatchdogTimer = null;
+      this.seekAlignedEpoch = -1;
+      this.seekRecoveryCount = 0;
       this.eofFlushed = false;
       this.endOfStreamCalled = false;
       this.feedWake = [];
       this.lastEvictAt = 0;
+      this.leaseId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      this.leaseTimer = null;
+      this.metaTouchCounter = 0;
+      this.mseAheadCapSec = null;
+      this.lastGapJumpAt = 0;
       this.playbackRate = Math.min(8, Math.max(0.5, Number(config.defaultPlaybackRate) || 1.0));
 
       this._onSeeking = this.handleSeeking.bind(this);
+      this._onSeeked = this.handleSeeked.bind(this);
       this._onTimeUpdate = this.handleTimeUpdate.bind(this);
       this._onSourceOpen = this.handleSourceOpen.bind(this);
       this._onRateChange = this.handleRateChange.bind(this);
+      this._onWaiting = this.handleWaiting.bind(this);
+      this._onVisibilityChange = this.handleVisibilityChange.bind(this);
     }
 
     effectiveMseAheadSec() {
-      return Math.min(120, Math.round(BASE_MSE_AHEAD_SEC * Math.max(1, this.playbackRate)));
+      const base = Math.min(75, Math.round(BASE_MSE_AHEAD_SEC * Math.max(1, this.playbackRate)));
+      return this.mseAheadCapSec ? Math.min(base, this.mseAheadCapSec) : base;
+    }
+
+    maxTrackBufferedDuration() {
+      let maxDur = 0;
+      for (const trackState of this.tracks.values()) {
+        const b = trackState.sb.buffered;
+        if (!b || b.length === 0) continue;
+        let sum = 0;
+        for (let i = 0; i < b.length; i++) {
+          sum += Math.max(0, b.end(i) - b.start(i));
+        }
+        if (sum > maxDur) maxDur = sum;
+      }
+      return maxDur;
     }
 
     async start() {
@@ -903,6 +1253,17 @@
       const videoKey = await sha256Hex(pathname);
       if (this.destroyed) return;
 
+      touchLease(this.leaseId, videoKey);
+      this.leaseTimer = setInterval(() => {
+        if (this.destroyed) return;
+        touchLease(this.leaseId, videoKey);
+        this.metaTouchCounter++;
+        if (this.metaTouchCounter >= 12 && this.downloader?.totalSize > 0) {
+          this.metaTouchCounter = 0;
+          this.downloader.store.saveMeta(this.downloader.totalSize);
+        }
+      }, LEASE_HEARTBEAT_MS);
+
       const dlConfig = { ...this.config, playbackRate: this.playbackRate };
       this.downloader = new ShardDownloader(this.origUrl, videoKey, dlConfig);
       this.mediaSource = new MediaSource();
@@ -910,8 +1271,11 @@
 
       this.mediaSource.addEventListener("sourceopen", this._onSourceOpen, { once: true });
       this.video.addEventListener("seeking", this._onSeeking);
+      this.video.addEventListener("seeked", this._onSeeked);
       this.video.addEventListener("timeupdate", this._onTimeUpdate);
       this.video.addEventListener("ratechange", this._onRateChange);
+      this.video.addEventListener("waiting", this._onWaiting);
+      document.addEventListener("visibilitychange", this._onVisibilityChange);
 
       this.origSrcSetter.call(this.video, this.blobUrl);
     }
@@ -977,13 +1341,30 @@
             sb,
             queue: [],
             updating: false,
+            activeOp: null,
             needAbort: false,
+            quotaRetries: 0,
             epoch: this.seekEpoch
           };
           sb.addEventListener("updateend", () => {
             trackState.updating = false;
+            trackState.activeOp = null;
+            if (
+              this.video &&
+              this.video.currentTime < 0.05 &&
+              this.video.buffered &&
+              this.video.buffered.length > 0
+            ) {
+              const firstStart = this.video.buffered.start(0);
+              if (firstStart > 0.05 && firstStart < 1.5) {
+                try {
+                  this.video.currentTime = firstStart;
+                } catch {}
+              }
+            }
             this.pumpTrack(trackState);
             this.maybeEndOfStream();
+            this.alignStuckSeek();
             this.wakeFeeder();
           });
           sb.addEventListener("error", () => {
@@ -1033,7 +1414,7 @@
       if (
         this.destroyed ||
         !this.mediaSource ||
-        this.mediaSource.readyState !== "open" ||
+        this.mediaSource.readyState === "closed" ||
         trackState.updating ||
         trackState.sb.updating
       ) {
@@ -1050,13 +1431,35 @@
       if (trackState.queue.length === 0) return;
       const item = trackState.queue.shift();
 
+      if (item.type === "removeAll") {
+        const b = trackState.sb.buffered;
+        if (b && b.length > 0) {
+          const dur = Number.isFinite(this.mediaSource.duration) ? this.mediaSource.duration : 0;
+          const end = Math.max(b.end(b.length - 1), dur) + 1;
+          try {
+            trackState.updating = true;
+            trackState.activeOp = "removeAll";
+            trackState.sb.remove(0, end);
+          } catch {
+            trackState.updating = false;
+            trackState.activeOp = null;
+            this.pumpTrack(trackState);
+          }
+        } else {
+          this.pumpTrack(trackState);
+        }
+        return;
+      }
+
       if (item.type === "remove") {
         if (item.end > item.start) {
           try {
             trackState.updating = true;
+            trackState.activeOp = "remove";
             trackState.sb.remove(item.start, item.end);
           } catch {
             trackState.updating = false;
+            trackState.activeOp = null;
             this.pumpTrack(trackState);
           }
         } else {
@@ -1068,16 +1471,33 @@
       if (item.type === "append") {
         try {
           trackState.updating = true;
+          trackState.activeOp = "append";
           trackState.sb.appendBuffer(item.data);
+          trackState.quotaRetries = 0;
         } catch (err) {
           trackState.updating = false;
+          trackState.activeOp = null;
           if (err && err.name === "QuotaExceededError") {
             trackState.queue.unshift(item);
+            trackState.quotaRetries = (trackState.quotaRetries || 0) + 1;
+            this.mseAheadCapSec = Math.max(18, Math.floor(this.effectiveMseAheadSec() * 0.7));
+
             const cur = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
-            const evictEnd = Math.max(0, cur - 5);
-            if (evictEnd > 0.5) {
-              trackState.queue.unshift({ type: "remove", start: 0, end: evictEnd });
+            const b = trackState.sb.buffered;
+            const firstStart = b && b.length > 0 ? b.start(0) : 0;
+            const lastEnd = b && b.length > 0 ? b.end(b.length - 1) : 0;
+            const safeBehindEnd = cur - 15;
+
+            if (b && b.length > 0 && firstStart < cur - 16 && safeBehindEnd > firstStart + 0.5) {
+              trackState.queue.unshift({ type: "remove", start: 0, end: safeBehindEnd });
               this.pumpTrack(trackState);
+            } else if (b && b.length > 0 && lastEnd > cur + 28) {
+              trackState.queue.unshift({ type: "remove", start: cur + 25, end: lastEnd + 0.5 });
+              this.pumpTrack(trackState);
+            } else if (trackState.quotaRetries <= 6) {
+              setTimeout(() => {
+                if (!this.destroyed) this.pumpTrack(trackState);
+              }, 300);
             } else {
               this.fallback("quota-exceeded");
             }
@@ -1107,6 +1527,35 @@
       try {
         this.mediaSource.endOfStream();
       } catch {}
+    }
+
+    hasPendingRemoveAll() {
+      for (const t of this.tracks.values()) {
+        if (t.activeOp === "removeAll") return true;
+        for (let i = 0; i < t.queue.length; i++) {
+          if (t.queue[i].type === "removeAll") return true;
+        }
+      }
+      return false;
+    }
+
+    nextRequiredTrackOffset() {
+      if (!this.mp4box || !Array.isArray(this.mp4box.fragmentedTracks)) return null;
+      let minOffset = Infinity;
+      for (let i = 0; i < this.mp4box.fragmentedTracks.length; i++) {
+        const ft = this.mp4box.fragmentedTracks[i];
+        const trak = ft?.trak;
+        if (!trak || !Array.isArray(trak.samples)) continue;
+        const idx = trak.nextSample || 0;
+        if (idx < trak.samples.length) {
+          const s = trak.samples[idx];
+          if (s && Number.isFinite(s.offset)) {
+            const off = s.offset + (s.alreadyRead || 0);
+            if (off < minOffset) minOffset = off;
+          }
+        }
+      }
+      return Number.isFinite(minOffset) ? minOffset : null;
     }
 
     maxQueuedSegs() {
@@ -1151,8 +1600,16 @@
         }
 
         if (this.isReady) {
+          if (this.hasPendingRemoveAll()) {
+            await this.waitFeeder(50);
+            continue;
+          }
           const ahead = bufferedAheadSec(this.video);
-          if (ahead >= this.effectiveMseAheadSec() || this.maxQueuedSegs() >= MAX_PENDING_SEGS_PER_TRACK) {
+          if (
+            ahead >= this.effectiveMseAheadSec() ||
+            this.maxTrackBufferedDuration() >= this.effectiveMseAheadSec() + 30 ||
+            this.maxQueuedSegs() >= MAX_PENDING_SEGS_PER_TRACK
+          ) {
             await this.waitFeeder(250);
             continue;
           }
@@ -1189,6 +1646,12 @@
         if (epoch !== this.seekEpoch) continue;
 
         if (typeof nextOffset === "number" && Number.isFinite(nextOffset)) {
+          if (nextOffset >= this.downloader.totalSize) {
+            const needed = this.nextRequiredTrackOffset();
+            if (needed !== null && needed < this.downloader.totalSize && needed !== offset) {
+              nextOffset = needed;
+            }
+          }
           this.feedOffset = nextOffset;
         } else {
           this.feedOffset = offset + ab.byteLength;
@@ -1211,14 +1674,125 @@
         const b = trackState.sb.buffered;
         if (!b || b.length === 0) continue;
         const firstStart = b.start(0);
-        if (curTime - firstStart > 50) {
-          const removeEnd = Math.max(firstStart, curTime - 35);
+        if (curTime - firstStart > MSE_BEHIND_EVICT_TRIGGER_SEC) {
+          const removeEnd = Math.max(firstStart, curTime - MSE_BEHIND_KEEP_SEC);
           if (removeEnd > firstStart + 1) {
             trackState.queue.push({ type: "remove", start: firstStart, end: removeEnd });
             this.pumpTrack(trackState);
           }
         }
       }
+    }
+
+    handleWaiting() {
+      if (this.destroyed || !this.isReady || !this.video || this.video.paused || this.video.seeking) {
+        return;
+      }
+      const now = performance.now();
+      if (now - this.lastGapJumpAt < 1500) return;
+
+      const cur = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
+      const b = this.video.buffered;
+      if (!b || b.length === 0) return;
+
+      for (let i = 0; i < b.length; i++) {
+        const s = b.start(i);
+        const e = b.end(i);
+        if (cur >= s - 0.05 && cur < e - 0.1) {
+          return;
+        }
+        if (s > cur + 0.01 && s <= cur + 1.0) {
+          this.lastGapJumpAt = now;
+          try {
+            this.video.currentTime = s + 0.02;
+          } catch {}
+          return;
+        }
+      }
+    }
+
+    handleVisibilityChange() {
+      if (this.destroyed || document.visibilityState !== "visible") return;
+      if (this.downloader?.videoKey) {
+        touchLease(this.leaseId, this.downloader.videoKey);
+      }
+      this.downloader?.wakeAll();
+      this.wakeFeeder();
+    }
+
+    handleSeeked() {
+      clearTimeout(this.seekWatchdogTimer);
+      this.seekWatchdogTimer = null;
+      this.seekRecoveryCount = 0;
+    }
+
+    alignStuckSeek() {
+      if (this.destroyed || !this.isReady || !this.video || !this.video.seeking || this.hasPendingRemoveAll()) {
+        return;
+      }
+      const cur = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
+      const b = this.video.buffered;
+      if (!b || b.length === 0) return;
+
+      for (let i = 0; i < b.length; i++) {
+        const s = b.start(i);
+        const e = b.end(i);
+        if (cur >= s && cur < e - 0.05) {
+          return;
+        }
+      }
+
+      if (this.seekAlignedEpoch === this.seekEpoch) return;
+
+      for (let i = 0; i < b.length; i++) {
+        const s = b.start(i);
+        if (s > cur && s <= cur + 1.5) {
+          this.seekAlignedEpoch = this.seekEpoch;
+          try {
+            this.video.currentTime = s + 0.01;
+          } catch {}
+          return;
+        }
+      }
+
+      if (this.eofFlushed) {
+        const lastS = b.start(b.length - 1);
+        const lastE = b.end(b.length - 1);
+        if (cur >= lastE - 0.05 && lastE > lastS + 0.05) {
+          this.seekAlignedEpoch = this.seekEpoch;
+          try {
+            this.video.currentTime = Math.max(lastS, lastE - 0.15);
+          } catch {}
+        }
+      }
+    }
+
+    scheduleSeekWatchdog(epoch) {
+      clearTimeout(this.seekWatchdogTimer);
+      this.seekWatchdogTimer = setTimeout(() => {
+        if (this.destroyed || !this.isReady || this.seekEpoch !== epoch || !this.video?.seeking) return;
+        this.alignStuckSeek();
+        this.seekWatchdogTimer = setTimeout(() => {
+          if (
+            this.destroyed ||
+            !this.isReady ||
+            this.seekEpoch !== epoch ||
+            !this.video?.seeking ||
+            this.hasPendingRemoveAll()
+          ) {
+            return;
+          }
+          this.alignStuckSeek();
+          if (
+            this.video.seeking &&
+            !isBufferedAt(this.video.buffered, this.video.currentTime, 0, 0.05) &&
+            this.seekRecoveryCount < 2
+          ) {
+            this.seekRecoveryCount++;
+            this.performSeek(Math.max(0, this.video.currentTime), true);
+          }
+        }, 1100);
+      }, 450);
     }
 
     handleSeeking() {
@@ -1234,60 +1808,96 @@
         if (this.destroyed || !this.isReady) return;
         const curTarget = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
 
-        // Check if target is already buffered across all active SourceBuffers
-        let allBuffered = this.tracks.size > 0;
-        for (const t of this.tracks.values()) {
-          if (!isBufferedAt(t.sb.buffered, curTarget)) {
-            allBuffered = false;
-            break;
+        // Check if target is strictly covered by video.buffered AND all active SourceBuffers
+        let allBuffered =
+          this.tracks.size > 0 && isBufferedAt(this.video.buffered, curTarget, 0, 0.15);
+        if (allBuffered) {
+          for (const t of this.tracks.values()) {
+            if (!isBufferedAt(t.sb.buffered, curTarget, 0, 0.15)) {
+              allBuffered = false;
+              break;
+            }
           }
         }
         if (allBuffered) {
           this.wakeFeeder();
+          this.scheduleSeekWatchdog(this.seekEpoch);
           return;
         }
 
-        this.performSeek(curTarget);
+        this.performSeek(curTarget, false);
       }, 40);
     }
 
-    performSeek(targetTime) {
+    performSeek(targetTime, isRecovery = false) {
       if (this.destroyed || !this.mp4box) return;
+      if (!isRecovery) {
+        this.seekRecoveryCount = 0;
+      }
       this.seekEpoch++;
       this.eofFlushed = false;
       this.endOfStreamCalled = false;
 
       const epoch = this.seekEpoch;
+
+      // Discard partial pre-seek fragment streams, unemitted sample buffers, and stale input buffers
+      try {
+        this.mp4box.nextSeekPosition = undefined;
+        if (Array.isArray(this.mp4box.fragmentedTracks)) {
+          for (let i = 0; i < this.mp4box.fragmentedTracks.length; i++) {
+            this.mp4box.fragmentedTracks[i].segmentStream = null;
+          }
+        }
+        if (this.mp4box.samplesDataSize > 0 && this.mp4box.moov?.traks) {
+          for (let t = 0; t < this.mp4box.moov.traks.length; t++) {
+            const trak = this.mp4box.moov.traks[t];
+            if (!trak.samples) continue;
+            for (let s = 0; s < trak.samples.length; s++) {
+              if (trak.samples[s]?.data) {
+                try {
+                  this.mp4box.releaseSample(trak, s);
+                } catch {}
+              }
+            }
+          }
+        }
+        if (this.mp4box.stream && Array.isArray(this.mp4box.stream.buffers)) {
+          this.mp4box.stream.buffers.length = 0;
+          this.mp4box.stream.buffer = new ArrayBuffer(0);
+          this.mp4box.stream.bufferIndex = 0;
+        }
+      } catch {}
+
       let seekInfo;
       try {
-        seekInfo = this.mp4box.seek(targetTime, true);
+        const seekTarget = Math.max(0, targetTime - 0.5);
+        seekInfo = this.mp4box.seek(seekTarget, true);
       } catch (err) {
         this.fallback(`mp4box-seek-error: ${err?.message || err}`);
         return;
       }
 
+      if (this.mp4box.moov?.traks) {
+        for (let t = 0; t < this.mp4box.moov.traks.length; t++) {
+          const trak = this.mp4box.moov.traks[t];
+          trak.lastValidSample = trak.nextSample || 0;
+        }
+      }
+
       for (const trackState of this.tracks.values()) {
         trackState.epoch = epoch;
         trackState.queue = trackState.queue.filter((item) => item.isInit);
-        if (trackState.queue.length === 0) {
-          trackState.needAbort = true;
-        }
-
-        const b = trackState.sb.buffered;
-        if (b && b.length > 0) {
-          const minS = b.start(0);
-          const maxE = b.end(b.length - 1);
-          if (maxE > minS) {
-            trackState.queue.push({ type: "remove", start: minS, end: maxE });
-          }
-        }
+        trackState.needAbort = true;
+        trackState.quotaRetries = 0;
+        trackState.queue.push({ type: "removeAll" });
         this.pumpTrack(trackState);
       }
 
       if (seekInfo && typeof seekInfo.offset === "number") {
         this.feedOffset = seekInfo.offset;
-        this.downloader.setCursorByte(seekInfo.offset);
+        this.downloader.setCursorByte(seekInfo.offset, true);
       }
+      this.scheduleSeekWatchdog(epoch);
       this.wakeFeeder();
     }
 
@@ -1343,6 +1953,7 @@
 
     fallback(reason) {
       if (this.destroyed) return;
+      console.warn("[Flowjet] fallback to direct URL:", reason);
       const resumeAt = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
       const wasPaused = this.video.paused;
       const video = this.video;
@@ -1353,6 +1964,8 @@
       this.destroy();
 
       try {
+        video.dataset.cycityFallbackUrl = origUrl;
+        video.dataset.cycityHookedUrl = origUrl;
         origSrcSetter.call(video, origUrl);
         video.load();
         if (resumeAt > 0.5) {
@@ -1378,10 +1991,18 @@
       if (this.destroyed) return;
       this.destroyed = true;
       clearTimeout(this.seekDebounceTimer);
+      clearTimeout(this.seekWatchdogTimer);
+      this.seekWatchdogTimer = null;
+      clearInterval(this.leaseTimer);
+      this.leaseTimer = null;
+      releaseLease(this.leaseId);
       try {
         this.video.removeEventListener("seeking", this._onSeeking);
+        this.video.removeEventListener("seeked", this._onSeeked);
         this.video.removeEventListener("timeupdate", this._onTimeUpdate);
         this.video.removeEventListener("ratechange", this._onRateChange);
+        this.video.removeEventListener("waiting", this._onWaiting);
+        document.removeEventListener("visibilitychange", this._onVisibilityChange);
       } catch {}
       if (this.downloader) {
         this.downloader.destroy();
@@ -1460,49 +2081,51 @@
     },
 
     async purgeExpiredIfNeeded(ttlMs = CACHE_TTL_MS) {
-      if (activeSession && !activeSession.destroyed) {
-        return { purged: false, reason: "session-active" };
-      }
       if (typeof window.caches === "undefined") {
         return { purged: false, reason: "no-cache-api" };
       }
       try {
-        const exists = await window.caches.has(CACHE_NAME);
-        if (!exists) return { purged: false, reason: "empty" };
+        const activeKeys = getActiveLeaseVideoKeys();
+        const names = await window.caches.keys();
+        let purgedCount = 0;
 
-        const cache = await window.caches.open(CACHE_NAME);
-        const reqs = await cache.keys();
-        if (reqs.length === 0) {
-          await window.caches.delete(CACHE_NAME);
-          return { purged: true, reason: "no-entries" };
+        if (names.includes(LEGACY_CACHE_NAME) && activeKeys.size === 0) {
+          await window.caches.delete(LEGACY_CACHE_NAME);
+          purgedCount++;
         }
 
         const now = Date.now();
-        let hasFreshMeta = false;
-        for (let i = 0; i < reqs.length; i++) {
-          if (!reqs[i].url.endsWith("/meta")) continue;
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i];
+          if (!name.startsWith(EP_CACHE_PREFIX)) continue;
+          const videoKey = name.slice(EP_CACHE_PREFIX.length);
+          if (activeKeys.has(videoKey)) continue;
+
+          let isFresh = false;
           try {
-            const resp = await cache.match(reqs[i]);
+            const cache = await window.caches.open(name);
+            const resp = await cache.match(`${CACHE_ORIGIN}/${videoKey}/meta`);
             const meta = resp ? await resp.json() : null;
             if (meta && Number.isFinite(meta.updatedAt) && now - meta.updatedAt <= ttlMs) {
-              hasFreshMeta = true;
-              break;
+              isFresh = true;
             }
           } catch {}
+
+          if (!isFresh) {
+            if (await window.caches.delete(name)) {
+              purgedCount++;
+            }
+          }
         }
 
-        if (!hasFreshMeta) {
-          await window.caches.delete(CACHE_NAME);
-          return { purged: true, reason: "expired" };
-        }
-        return { purged: false, reason: "fresh" };
+        return { purged: purgedCount > 0, purgedCount, reason: purgedCount > 0 ? "expired" : "fresh" };
       } catch {
         return { purged: false, reason: "error" };
       }
     },
 
     async purgeAllDiskCache() {
-      if (activeSession && !activeSession.destroyed) {
+      if ((activeSession && !activeSession.destroyed) || hasAnyActiveLease()) {
         return { ok: false, reason: "session-active" };
       }
       return this.clearAllCaches();
@@ -1513,6 +2136,9 @@
         activeSession.downloader.store.clearRam();
         if (activeSession.downloader.states) {
           activeSession.downloader.states.fill(STATE_MISSING);
+          if (activeSession.downloader.diskSaved) {
+            activeSession.downloader.diskSaved.fill(0);
+          }
           activeSession.downloader.cachedCount = 0;
           activeSession.downloader.cacheHits = 0;
           activeSession.downloader.cacheHitBytes = 0;
@@ -1521,7 +2147,15 @@
       let deleted = false;
       try {
         if (typeof window.caches !== "undefined") {
-          deleted = await window.caches.delete(CACHE_NAME);
+          const names = await window.caches.keys();
+          for (let i = 0; i < names.length; i++) {
+            const name = names[i];
+            if (name === LEGACY_CACHE_NAME || name.startsWith(EP_CACHE_PREFIX)) {
+              if (await window.caches.delete(name)) {
+                deleted = true;
+              }
+            }
+          }
         }
       } catch {}
       return { ok: true, deleted };

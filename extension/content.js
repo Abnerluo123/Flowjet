@@ -728,7 +728,7 @@
         if (!isPlayPage()) {
           window.postMessage({ type: "CYCITY_BOOST_PURGE_IDLE" }, "*");
         }
-      }, 30000);
+      }, 60000);
     }
   }
 

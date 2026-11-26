@@ -95,6 +95,8 @@
       origSrcSetter.call(video, url);
       return;
     }
+    delete video.dataset.cycityFallbackUrl;
+    video.dataset.cycityHookedUrl = url;
     video.dataset.cycityOrigUrl = url;
     window.__CYCITY_BOOST_LAST_ORIG__ = url;
     window.__CYCITY_BOOST_VIDEO__ = video;
@@ -177,9 +179,12 @@
     set(val) {
       if (this instanceof HTMLVideoElement) {
         const strVal = val === null || val === undefined ? "" : String(val);
-        if (shouldAccelerateUrl(strVal)) {
-          attachAccelerated(this, strVal);
-          return;
+        if (strVal !== this.dataset.cycityFallbackUrl) {
+          delete this.dataset.cycityFallbackUrl;
+          if (shouldAccelerateUrl(strVal)) {
+            attachAccelerated(this, strVal);
+            return;
+          }
         }
         if (!strVal.startsWith("blob:")) {
           const active = window.CyCityBoostEngine?.getActiveSession();
@@ -241,7 +246,7 @@
     }
 
     if (!rawSrc || rawSrc.startsWith("blob:") || !shouldAccelerateUrl(rawSrc)) return;
-    if (video.dataset.cycityHookedUrl === rawSrc) return;
+    if (video.dataset.cycityHookedUrl === rawSrc || video.dataset.cycityFallbackUrl === rawSrc) return;
 
     video.dataset.cycityHookedUrl = rawSrc;
     if (fromSourceEl) {
@@ -493,6 +498,19 @@
 
   // ── Cross-World & Cross-Iframe Message Handling ───────────────────────────
   const pendingIframeStats = new Map();
+  let disconnectedChecks = 0;
+
+  function checkAndDetachDisconnected(active) {
+    if (active && active.video && !active.video.isConnected) {
+      disconnectedChecks++;
+      if (disconnectedChecks >= 2) {
+        disconnectedChecks = 0;
+        window.CyCityBoostEngine.detachActive();
+      }
+    } else {
+      disconnectedChecks = 0;
+    }
+  }
 
   window.addEventListener("message", async (event) => {
     const isSameWindow = event.source === window;
@@ -577,9 +595,7 @@
 
     if (msg.type === "CYCITY_BOOST_IFRAME_GET_STATS" && !IS_TOP) {
       const active = window.CyCityBoostEngine?.getActiveSession();
-      if (active && active.video && !active.video.isConnected) {
-        window.CyCityBoostEngine.detachActive();
-      }
+      checkAndDetachDisconnected(active);
       const stats = window.CyCityBoostEngine?.getStats(config) || null;
       try {
         window.parent.postMessage(
@@ -592,9 +608,7 @@
 
     if (msg.type === "CYCITY_BOOST_GET_STATS" && IS_TOP) {
       const active = window.CyCityBoostEngine?.getActiveSession();
-      if (active && active.video && !active.video.isConnected) {
-        window.CyCityBoostEngine.detachActive();
-      }
+      checkAndDetachDisconnected(active);
       const localStats = window.CyCityBoostEngine?.getStats(config) || null;
       if (localStats?.active || document.querySelectorAll("iframe").length === 0) {
         window.postMessage(

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Flowjet",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "轻量级纯浏览器视频多线程极速缓存与倍速播放扩展，支持滞回动态缓冲、长按倍速、页面净化与悬浮窗自动避让。",
   "icons": {
     "16": "icons/icon16.png",
